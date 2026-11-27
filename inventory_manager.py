@@ -10273,524 +10273,640 @@ def calc_entry_points(entry1, pbr, drop_pct, cur_price):
 
     return entry2, entry3
 
-# ═══════════════════════════════════════════════════════════════════════════
-# [추천 종목 탭 UI v2] 제품형 UI 정리 — 장식 최소화 · 컨트롤 바 단일화 · 좁은 화면 대응.
-#
-# v1과 동일하게 점수 계산(calc_ai_scores_detailed 등)·저평가 등급 기준·스캔/데이터
-# 수집·페이지네이션·상세 보기·관심종목 로직은 바꾸지 않는다. 바뀐 것은 화면 구성뿐:
-#   - 박스형 카드 → 구분선 행(row). 종목명 / 현재가 / 등급·AI 점수 / 근거 / 상세 보기
-#   - KPI 4칸 → 상단 한 줄 요약(caption)
-#   - 필터: 하나의 컨트롤 패널(프리셋 · 시장/정렬 · 등급) + 접이식 고급 필터
-#   - 인라인 HTML/배지/스피너 제거 → Streamlit 기본 위젯(caption, pills, progress)
-#   - unsafe_allow_html 은 구분선 CSS 1곳만 사용
-# ═══════════════════════════════════════════════════════════════════════════
-_RECO_GRADE_OPTIONS = ["S급", "A급", "B급", "C급", "D급"]
-_RECO_SCORE_BANDS = {
-    "400~499": (400, 499), "500~599": (500, 599), "600~699": (600, 699),
-    "700~799": (700, 799), "800~1000": (800, 1000),
-}
-_RECO_SCORE_OPTIONS = ["800~1000", "700~799", "600~699", "500~599", "400~499"]
-_RECO_MARKET_OPTIONS = ["전체", "코스피", "코스닥"]
-_RECO_SORT_OPTIONS = ["자동", "하락률 큰 순", "AI 점수 높은 순"]
-_RECO_PAGE_SIZE = 20
-_RECO_REQUIRED_COLS = ['종목코드', '종목명', '시장', 'PER', 'PBR', 'ROE', '부채비율',
-                       '고점 / 하락률', '배당수익률', '현재가_num']
-
-# 위젯 key → 초기값 (None = '선택 없음 = 전체')
-_RECO_FILTER_DEFAULTS = {
-    "reco_mkt_filter": "전체",
-    "reco_grade_pills": [],
-    "reco_ai_grade_pills": None,
-    "reco_fund_grade_pills": None,
-    "reco_mom_grade_pills": None,
-    "reco_strict_debt": True,
-    "reco_sort": "자동",
-}
-# 프리셋 = 기존 필터 값의 조합일 뿐, 등급/점수 기준 자체는 바꾸지 않는다.
-_RECO_PRESETS = {
-    "top": ("S·A급", {"reco_grade_pills": ["S급", "A급"]}, "저평가 등급 S·A급만 봅니다."),
-    "value": ("B급 이상", {"reco_grade_pills": ["S급", "A급", "B급"]}, "저평가 등급 S·A·B급을 함께 봅니다."),
-    "ai": ("AI 800+", {"reco_ai_grade_pills": "800~1000"}, "AI 종합점수 800~1000점만 봅니다. 점수 계산이 필요해 처음엔 시간이 걸릴 수 있어요."),
-    "wide": ("넓게 탐색", {"reco_strict_debt": False}, "부채비율 엄격 기준을 풀어 모든 등급의 부채비율 허들을 300%로 완화합니다."),
-}
-
-
-def _reco_copy_default(v):
-    return list(v) if isinstance(v, list) else v
-
-
-def _reco_init_filter_state():
-    """기본값 채우기 + (이전 버전/세션에서 남은) 유효하지 않은 값 정리."""
-    ss = st.session_state
-    for k, v in _RECO_FILTER_DEFAULTS.items():
-        ok = k in ss
-        if ok:
-            cur = ss[k]
-            if k == "reco_grade_pills":
-                ok = isinstance(cur, list) and all(g in _RECO_GRADE_OPTIONS for g in cur)
-            elif k in ("reco_ai_grade_pills", "reco_fund_grade_pills", "reco_mom_grade_pills"):
-                ok = cur is None or cur in _RECO_SCORE_BANDS
-            elif k == "reco_mkt_filter":
-                ok = cur is None or cur in _RECO_MARKET_OPTIONS
-            elif k == "reco_sort":
-                ok = cur in _RECO_SORT_OPTIONS
-            elif k == "reco_strict_debt":
-                ok = isinstance(cur, bool)
-        if not ok:
-            ss[k] = _reco_copy_default(v)
-
-
-def _reco_reset_filters(clear_pick=True):
-    for k, v in _RECO_FILTER_DEFAULTS.items():
-        st.session_state[k] = _reco_copy_default(v)
-    st.session_state.pop('_reco_page_n', None)
-    if clear_pick:
-        st.session_state['reco_preset_pick'] = None
-
-
-def _reco_apply_preset(preset_id):
-    _reco_reset_filters(clear_pick=False)
-    for k, v in _RECO_PRESETS[preset_id][1].items():
-        st.session_state[k] = _reco_copy_default(v)
-
-
-def _reco_on_preset_change():
-    pick = st.session_state.get('reco_preset_pick')
-    if pick is None:      # 선택된 프리셋을 다시 누르면 해제 = 초기화
-        _reco_reset_filters()
-        return
-    for pid, (label, _vals, _help) in _RECO_PRESETS.items():
-        if label == pick:
-            _reco_apply_preset(pid)
-            return
-
-
-def _reco_active_preset():
-    for pid, (label, vals, _help) in _RECO_PRESETS.items():
-        target = {k: _reco_copy_default(v) for k, v in _RECO_FILTER_DEFAULTS.items()}
-        target.update({k: _reco_copy_default(v) for k, v in vals.items()})
-        if all(st.session_state.get(k) == v or (st.session_state.get(k) is None and v in (None, [])) for k, v in target.items()):
-            return label
-    return None
-
-
-def _reco_start_bulk_scan():
-    st.session_state['_reco_ai_bulk_scan'] = True
-    st.session_state.pop('_reco_ai_bulk_scan_done_info', None)
-
-
-def _reco_more():
-    st.session_state['_reco_page_n'] = st.session_state.get('_reco_page_n', _RECO_PAGE_SIZE) + _RECO_PAGE_SIZE
-
-
-def _reco_toggle_watch(username, code, name, is_saved):
-    if is_saved:
-        remove_from_watchlist(username, code)
-        st.toast(f"'{name}'을(를) 관심종목에서 제거했습니다.")
-    else:
-        add_to_watchlist(username, code, name)
-        st.toast(f"'{name}'을(를) 관심종목에 추가했습니다.")
-
-
-def _reco_assign_grade(row, is_strict):
-    """저평가 등급 판정 — 기존 render_recommendations 내부 assign_grade와 기준·반환값 동일."""
-    per, pbr, roe, debt, drop, div = row['PER'], row['PBR'], row['ROE'], row['부채비율'], row['고점 / 하락률'], row['배당수익률']
-
-    s_debt = 100 if is_strict else 300
-    a_debt = 120 if is_strict else 300
-    b_debt = 150 if is_strict else 300
-    c_debt = 200 if is_strict else 300
-    d_debt = 300
-
-    if per <= 8 and pbr <= 0.8 and roe >= 12 and debt <= s_debt and drop <= -20.0 and div >= 3.0:
-        return "💎 S급 초저평가 고배당"
-    elif per <= 12 and pbr <= 1.2 and roe >= 10 and debt <= a_debt and drop <= -15.0 and div >= 1.5:
-        return "🥇 A급 우량 가치주"
-    elif per <= 15 and pbr <= 1.5 and roe >= 8 and debt <= b_debt and drop <= -10.0:
-        return "🥈 B급 적정 가치주"
-    elif per <= 25 and pbr <= 2.5 and roe >= 5 and debt <= c_debt and drop <= -5.0:
-        return "🥉 C급 성장 기대주"
-    elif per <= 40 and pbr <= 4.0 and roe >= 0 and debt <= d_debt and drop <= 0.0:
-        return "👀 D급 관심 종목"
-    return None
-
-
-def _reco_graded_df(reco_df, strict):
-    """등급 판정(행 단위 apply)은 후보/기준이 같으면 결과도 같으므로 세션에 캐시한다."""
-    try:
-        sig = (len(reco_df), bool(strict), str(reco_df['종목코드'].iloc[0]), str(reco_df['종목코드'].iloc[-1]),
-               round(float(pd.to_numeric(reco_df['현재가_num'], errors='coerce').sum()), 2))
-    except Exception:
-        sig = None
-    cached = st.session_state.get('_reco_graded_cache')
-    if sig is not None and cached and cached.get('sig') == sig:
-        return cached['df']
-    df = reco_df.copy()
-    df['등급'] = df.apply(lambda row: _reco_assign_grade(row, strict), axis=1)
-    df = df.dropna(subset=['등급'])
-    if sig is not None:
-        st.session_state['_reco_graded_cache'] = {'sig': sig, 'df': df}
-    return df
-
-
-def _reco_cached_score_maps(codes):
-    """이미 디스크에 계산돼 있는(신선한) 점수만 읽는다 — 네트워크 호출·계산 없음."""
-    disk = _load_ai_score_disk_cache()
-    score_map, fund_map, mom_map = {}, {}, {}
-    for c in codes:
-        c = str(c).zfill(6)
-        entry = disk.get(c)
-        if not _ai_cache_entry_fresh(entry):
-            continue
-        if entry.get("score") is not None:
-            score_map[c] = entry["score"]
-        if entry.get("fund") is not None:
-            fund_map[c] = entry["fund"]
-            mom_map[c] = entry.get("mom")
-    return score_map, fund_map, mom_map
-
-
-def _reco_fmt_ago(ts):
-    sec = max(0, time.time() - ts)
-    if sec < 60:
-        return "방금 전"
-    if sec < 3600:
-        return f"{int(sec // 60)}분 전"
-    if sec < 86400:
-        return f"{int(sec // 3600)}시간 전"
-    return f"{int(sec // 86400)}일 전"
-
-
-def _reco_row_text(row, grade_label, ai_score):
-    """종목명 / 현재가 / 등급·AI 점수 / 근거 — 같은 정보를 두 번 쓰지 않는다."""
-    name = row['종목명']
-    code = str(row['종목코드']).zfill(6)
-    market = row.get('시장', '')
-    price = row['현재가_num']
-    drop_pct = row['고점 / 하락률']
-    per, pbr, roe, debt = row['PER'], row['PBR'], row['ROE'], row['부채비율']
-    div = row.get('배당수익률', 0.0)
-    score_txt = f" · AI {int(ai_score)}점" if ai_score is not None else ""
-    return (
-        f"**{name}** :gray[{code} · {market}]  \n"
-        f"**{int(price):,}원** :gray[52주 고점 대비 {drop_pct:.1f}%]  \n"
-        f"{grade_label}{score_txt}  \n"
-        f":gray[PER {per:.1f} · PBR {pbr:.2f} · ROE {roe:.1f}% · 배당 {div:.1f}% · 부채 {debt:.0f}%]"
-    )
-
-
-def _reco_render_detail(row, grade_label):
-    """상세 보기를 켠 종목에서만 호출된다. 분할 진입 가이드 + 기존 AI 진단/FnGuide 본문."""
-    name = row['종목명']
-    code = str(row['종목코드']).zfill(6)
-    price = row['현재가_num']
-    drop_pct = row['고점 / 하락률']
-    per, pbr, roe, debt = row['PER'], row['PBR'], row['ROE'], row['부채비율']
-    div = row.get('배당수익률', 0.0)
-
-    entry_2nd, entry_3rd = calc_entry_points(price, pbr, drop_pct, price)
-    p2 = round((entry_2nd / price - 1) * 100, 1) if price else 0.0
-    p3 = round((entry_3rd / price - 1) * 100, 1) if price else 0.0
-    st.markdown(
-        f"**분할 진입 가이드** :gray[데이터 출처 {row.get('데이터출처', '🌐 실시간')}]  \n"
-        f"1차 {int(price):,}원 (25%) · 2차 {int(entry_2nd):,}원 ({p2:+.1f}%, 35%) · 3차 {int(entry_3rd):,}원 ({p3:+.1f}%, 40%)"
-    )
-
-    _diag_ready_key = f"reco_diag_ready_{code}"
-    _ai_cache_now = st.session_state.get('_reco_ai_score_cache', {})
-    _diag_is_warm = (code in _ai_cache_now) or st.session_state.get(_diag_ready_key, False)
-    if _diag_is_warm:
-        render_ai_diagnosis(name, code, per, pbr, roe, debt, drop_pct, div, grade_label)
-    else:
-        st.info("아직 AI 재무 데이터가 준비되지 않았습니다. 배치 계산이 끝날 때까지 기다리시거나, 아래 버튼으로 이 종목만 지금 바로 불러올 수 있어요 (몇 초 소요될 수 있습니다).")
-        if st.button(f"{name} AI 진단 지금 불러오기", key=f"reco_diag_load_{code}"):
-            st.session_state[_diag_ready_key] = True
-            st.rerun()
-    btn_key = f"reco_fn_{code}"
-    data_key = f"reco_fn_data_{code}"
-    if st.button("실시간 재무 데이터 불러오기 (FnGuide)", key=btn_key):
-        with st.spinner(f"'{name}'의 최신 기업 개요와 재무제표를 가져오는 중입니다..."):
-            st.session_state[data_key] = True
-    if st.session_state.get(data_key):
-        draw_fnguide_details(code)
-
-
-# 유일한 커스텀 CSS: 행 사이 얇은 구분선 (색은 앱 테마의 회색 계열)
-_RECO_CSS = """
-<style>
-[class*="st-key-reco_row_"] { border-bottom: 1px solid rgba(128,128,128,0.18); padding: 4px 0 12px 0; }
-</style>
-"""
-
-_RECO_GRADE_TABLE_MD = """
-| 등급 | PER | PBR | ROE | 배당수익률 | 부채비율(엄격) | 고점 하락률 |
-|---|---|---|---|---|---|---|
-| S급 초저평가 고배당 | 8 이하 | 0.8 이하 | 12% 이상 | 3.0% 이상 | 100% 이하 | -20% 이하 |
-| A급 우량 가치주 | 12 이하 | 1.2 이하 | 10% 이상 | 1.5% 이상 | 120% 이하 | -15% 이하 |
-| B급 적정 가치주 | 15 이하 | 1.5 이하 | 8% 이상 | - | 150% 이하 | -10% 이하 |
-| C급 성장 기대주 | 25 이하 | 2.5 이하 | 5% 이상 | - | 200% 이하 | -5% 이하 |
-| D급 관심 종목 | 40 이하 | 4.0 이하 | 0% 이상 | - | 300% 이하 | 0% 이하 |
-"""
-
-
 def render_recommendations():
-    _reco_init_filter_state()
-    st.markdown(_RECO_CSS, unsafe_allow_html=True)
+    st.header(
+        "추천 종목",
+        help="""💡 **[추천 종목 엔진 목표]**\n\n단순히 재무제표만 좋은 기업을 찾는 것이 아닙니다.\n안정적인 실적과 고배당 매력을 갖춘 '우량주' 중에서도,\n최근 52주 고점 대비 유의미하게 하락하여 **'안전 마진'이 확보된 진입하기 좋은 저평가 종목**만을 엄선합니다."""
+    )
+    st.markdown("<hr style='margin: 10px 0 15px 0; border-color: #E5E7EB;'>", unsafe_allow_html=True)
 
-    # ── 1) 상단: 제목 · 짧은 설명 · 상태 한 줄 · 주요 액션 ──────────────────────
-    _reco_df = load_reco_df()          # rerun당 1회만 읽는다
-    _has_data = not _reco_df.empty
+    # 버튼/안내 문구에 필요한 데이터를 먼저 계산 (헤더에 버튼을 바로 배치하기 위해)
+    screener_df = load_screener_df()
 
-    st.header("추천 종목")
-    st.caption("52주 고점 대비 하락한 저평가 우량주를 등급별로 모아 보여줍니다. 투자 판단의 참고 자료이며 매수 추천이 아닙니다.")
+    warn_text = None
+    if screener_df.empty:
+        warn_text = "저장된 전체 시장 데이터가 없습니다. 스캔 버튼 클릭 시 '전체 시장 스캔'이 1단계로 자동 진행됩니다. (약 15초 추가 소요)"
+    elif not load_reco_df().empty:
+        warn_text = "✅ 이전 스캔 결과를 그대로 불러왔습니다. 최신 시세로 다시 확인하려면 [스캔 실행]을 눌러주세요."
 
-    n_total = len(_reco_df) if _has_data else 0
-    _missing_cols = [c for c in _RECO_REQUIRED_COLS if c not in _reco_df.columns] if _has_data else []
-    graded_df = None
-    _cache_s, _cache_f, _cache_m = {}, {}, {}
-    if _has_data and not _missing_cols:
-        # 등급 판정은 부채 기준(토글)에 따라 달라지므로, 위젯 값(session_state)을 그대로 사용한다.
-        graded_df = _reco_graded_df(_reco_df, bool(st.session_state.get("reco_strict_debt", True)))
-        _cache_s, _cache_f, _cache_m = _reco_cached_score_maps(_reco_df['종목코드'])
+    with st.container(key="quant_card_box"):
+        st.markdown("""
+            <style>
+            .st-key-quant_card_box { background:#F8FAFC; border:1px solid #E2E8F0; border-radius:8px; padding:20px; margin-bottom:20px; }
+            .st-key-quant_card_box .stButton > button { padding: 4px 14px !important; font-size: 12.5px !important; }
+            </style>
+        """, unsafe_allow_html=True)
 
-    c_status, c_scan = st.columns([3, 1])
-    with c_status:
-        if _has_data:
-            _saved_ts = os.path.getmtime(RECO_PATH) if os.path.exists(RECO_PATH) else None
-            _parts = [f"마지막 스캔 {_reco_fmt_ago(_saved_ts)}" if _saved_ts else "저장된 스캔 결과"]
-            _parts.append(f"후보 {n_total:,}")
-            if graded_df is not None:
-                _parts.append(f"등급 충족 {len(graded_df):,}")
-                _parts.append(f"AI 점수 {len(_cache_s):,}/{n_total:,}")
-            st.caption(" · ".join(_parts))
-        else:
-            st.caption("저장된 추천 데이터가 없습니다.")
-    with c_scan:
-        btn_scan = st.button("다시 스캔" if _has_data else "스캔 실행", type="secondary" if _has_data else "primary",
-                             key="quant_scan_btn",
-                             help="전체 시장 스캔 → 52주 고점 매칭까지 새로 실행합니다. 최신 시세로 확인하고 싶을 때만 누르세요.")
+        col_title, col_btn = st.columns([5, 1])
+        with col_title:
+            st.markdown("<h4 style='margin-top:0; margin-bottom:0; font-size:16px; color:#0F172A;'>🎯 퀀트 스코어링 추천 엔진 (사용자 맞춤 등급제)</h4>", unsafe_allow_html=True)
+        with col_btn:
+            btn_scan = st.button("스캔 실행", use_container_width=True, key="quant_scan_btn")
 
-    if not _has_data and load_screener_df().empty:
-        # 후보가 없을 때만 전체 시장 데이터 유무를 확인한다.
-        st.warning("저장된 전체 시장 데이터가 없습니다. [스캔 실행]을 누르면 '전체 시장 스캔'이 1단계로 자동 진행됩니다. (약 15초 추가 소요)")
+        st.markdown("""
+            <p style='font-size:13px; color:#475569; line-height:1.7; margin-bottom:12px;'>
+                펀더멘털(PER, PBR, ROE, 부채비율)과 타이밍(52주 고점 하락률) 및 배당수익률 안전마진을 결합하여 종목을 세분화합니다.<br>
+                <b>⚠️ 본 데이터는 투자 판단의 참고 자료이며, 매수 추천이 아닙니다.</b>
+            </p>
+            <table style='width:100%; border-collapse: collapse; font-size:12px; text-align:center;'>
+                <tr style='background-color:#F1F5F9; border-bottom:2px solid #CBD5E1;'>
+                    <th style='padding:6px;'>등급</th><th style='padding:6px;'>PER</th><th style='padding:6px;'>PBR</th><th style='padding:6px;'>ROE</th><th style='padding:6px;'>배당수익률</th><th style='padding:6px;'>부채비율(엄격)</th><th style='padding:6px;'>고점 하락률</th>
+                </tr>
+                <tr style='border-bottom:1px solid #E2E8F0;'>
+                    <td style='padding:6px; font-weight:600; color:#F59E0B;'>🥉 C급 성장 기대주</td><td>25 이하</td><td>2.5 이하</td><td>5% 이상</td><td>-</td><td>200% 이하</td><td>-5% 이하</td>
+                </tr>
+                <tr style='border-bottom:1px solid #E2E8F0;'>
+                    <td style='padding:6px; font-weight:600; color:#10B981;'>🥈 B급 적정 가치주</td><td>15 이하</td><td>1.5 이하</td><td>8% 이상</td><td>-</td><td>150% 이하</td><td>-10% 이하</td>
+                </tr>
+                <tr style='border-bottom:1px solid #E2E8F0;'>
+                    <td style='padding:6px; font-weight:600; color:#3B82F6;'>🥇 A급 우량 가치주</td><td>12 이하</td><td>1.2 이하</td><td>10% 이상</td><td>1.5% 이상</td><td>120% 이하</td><td>-15% 이하</td>
+                </tr>
+                <tr style='background-color:#EEF2FF;'>
+                    <td style='padding:6px; font-weight:600; color:#7C3AED;'>💎 S급 초저평가 고배당</td><td style='color:#7C3AED;'>8 이하</td><td style='color:#7C3AED;'>0.8 이하</td><td style='color:#7C3AED;'>12% 이상</td><td style='color:#7C3AED;'>3.0% 이상</td><td style='color:#7C3AED;'>100% 이하</td><td style='color:#7C3AED;'>-20% 이하</td>
+                </tr>
+            </table>
+        """, unsafe_allow_html=True)
+
+    with st.container(key="quant_info_box"):
+        st.markdown("""
+            <style>
+            .st-key-quant_info_box { margin-bottom: 8px !important; margin-top: -6px !important; }
+            </style>
+        """, unsafe_allow_html=True)
+        if warn_text:
+            st.markdown(f"<div style='font-size:12.5px; color:#B45309; line-height:1.5; margin-top:2px;'>{warn_text}</div>", unsafe_allow_html=True)
 
     if btn_scan or "unified_scan" in st.session_state.get("_scan_jobs", {}):
         run_unified_market_scan_async()
 
-    # ── 2) 데이터 없음 / 형식 이상 ─────────────────────────────────────────
-    if not _has_data:
-        if "unified_scan" not in st.session_state.get("_scan_jobs", {}):
-            st.info("아직 추천 종목 데이터가 없습니다. **[스캔 실행]** 을 누르면 전체 시장을 스캔해 저평가 등급별 추천 종목을 보여드립니다.")
-        return
-    if _missing_cols:
-        st.warning(f"저장된 추천 데이터의 형식이 현재 버전과 맞지 않습니다(누락 컬럼: {', '.join(_missing_cols)}). "
-                   "[다시 스캔]을 눌러 데이터를 새로 만들어주세요.")
-        return
+    _reco_df = load_reco_df()
+    if not _reco_df.empty:
+        st.markdown("<hr style='margin: 25px 0 20px 0; border-color: #E5E7EB;'>", unsafe_allow_html=True)
+        st.markdown("<h4 style='font-size: 16px; margin-bottom:15px;'>🎛️ 추천 종목 제어판 (실시간 필터링)</h4>", unsafe_allow_html=True)
 
-    # ── 3) 컨트롤 패널: 빠른 선택 · 시장/정렬 · 등급 (기본) + 고급 필터(접힘) ─────
-    with st.container(border=True):
-        st.session_state['reco_preset_pick'] = _reco_active_preset()
-        st.pills("빠른 선택", [v[0] for v in _RECO_PRESETS.values()], key="reco_preset_pick",
-                 on_change=_reco_on_preset_change,
-                 help="자주 쓰는 필터 조합입니다. 다시 누르면 해제(초기화)됩니다. "
-                      + " / ".join(f"{v[0]}: {v[2]}" for v in _RECO_PRESETS.values()))
+        market_filter = st.selectbox("시장 분류", ["전체", "코스피", "코스닥"], key="reco_mkt_filter")
 
-        _m1, _m2 = st.columns(2)
-        with _m1:
-            market_filter = st.segmented_control("시장", _RECO_MARKET_OPTIONS, key="reco_mkt_filter") or "전체"
-        with _m2:
-            sort_choice = st.selectbox("정렬", _RECO_SORT_OPTIONS, key="reco_sort",
-                                       help="자동: 점수 필터를 켜면 그 점수 높은 순, 아니면 52주 고점 대비 하락률이 큰 순. AI 점수 정렬은 이미 계산된 점수만 반영됩니다.")
-        selected_grades = list(st.pills("저평가 등급 (여러 개 선택 · 비우면 전체)", _RECO_GRADE_OPTIONS,
-                                        selection_mode="multi", key="reco_grade_pills",
-                                        help="PER·PBR·ROE·배당·부채비율·52주 고점 하락률을 종합한 등급입니다. 기준은 화면 맨 아래 '등급 기준표'에서 확인하세요.") or [])
+        # ⚠️ [UI] st.pills는 버튼 너비/높이를 직접 지정하는 파라미터가 없고, 라벨
+        # 텍스트 길이(+이모지 글리프 크기)에 따라 자동으로 크기가 정해진다. 등급
+        # pills("💎 S급" 등, 2글자)와 AI 점수 pills("🚀 800~1000" 등)가 텍스트
+        # 길이도 다르고 쓰인 이모지도 서로 달라서, 두 줄이 자연스럽게는 크기가
+        # 안 맞았다. 두 그룹 모두 같은 최소 너비/높이를 갖도록 CSS로 강제한다.
+        st.markdown("""
+            <style>
+            div[data-testid="stPills"] button {
+                min-width: 92px;
+                min-height: 34px;
+                font-size: 13px;
+            }
+            </style>
+        """, unsafe_allow_html=True)
 
-        with st.expander("고급 필터 · 점수 / 부채 기준", expanded=False):
-            strict_debt = st.toggle("부채비율 '엄격 기준' 적용 (권장)", key="reco_strict_debt",
-                                    help="해제 시 모든 등급의 부채비율 허들을 300%로 완화하여 더 많은 종목을 탐색합니다.")
-            st.caption("점수 필터는 서로, 그리고 저평가 등급과 AND로 적용됩니다. 구간을 고르면 해당 종목의 AI 점수 계산이 필요합니다.")
-            ai_grade_filter = st.pills("AI 종합점수 (1000점 만점)", _RECO_SCORE_OPTIONS, key="reco_ai_grade_pills",
-                                       help="추세·수급·거래량·재무·밸류·모멘텀·패턴·리스크를 종합한 점수입니다.") or "전체보기"
-            fund_grade_filter = st.pills("기업체력 (재무+밸류)", _RECO_SCORE_OPTIONS, key="reco_fund_grade_pills",
-                                         help="기업체력(재무+밸류, 원래 300점 만점)을 1000점 만점으로 환산한 점수입니다.") or "전체보기"
-            mom_grade_filter = st.pills("모멘텀 (추세·수급·패턴 등)", _RECO_SCORE_OPTIONS, key="reco_mom_grade_pills",
-                                        help="모멘텀(원래 700점 만점)을 1000점 만점으로 환산한 점수입니다.") or "전체보기"
-            st.button("AI 점수 일괄 계산", key="reco_ai_bulk_scan_btn", on_click=_reco_start_bulk_scan,
-                      help="점수 구간을 고르지 않아도 전체 후보의 AI 종합점수를 백그라운드로 미리 계산해둡니다. 계산해두면 이후 점수 필터가 바로 적용됩니다. (종목당 외부 조회가 필요해 시간이 걸립니다)")
+        st.markdown("<div style='font-size:13px; font-weight:600; color:#475569; margin:14px 0 6px;'>📊 저평가 등급 필터</div>", unsafe_allow_html=True)
+        selected_grade = st.pills(
+            "등급 필터",
+            ["전체보기", "💎 S급", "🥇 A급", "🥈 B급", "🥉 C급", "👀 D급"],
+            default="전체보기",
+            label_visibility="collapsed"
+        )
+        if selected_grade is None:
+            selected_grade = "전체보기"
 
-    # ── 4) 필터 적용 (기준·계산 로직은 v1/원본 그대로) ──────────────────────
-    # graded_df: 상단에서 부채 토글 값(session_state) 기준으로 이미 판정·캐시됨(위젯 값과 동일)
-    n_graded = len(graded_df)
-    display_df = graded_df
-    funnel = []
+        # ── [AI 등급 필터] 저평가 등급(S~D, 위 selected_grade)과는 완전히 독립된
+        # 두 번째 필터 축. "S/A/B만 먼저 거르고 그 안에서 AI 점수"가 아니라, 두
+        # 필터를 나란히 두고 AND로 조합한다 — S/A/B급만 되면 후보 자체가 너무
+        # 적어지는 문제를 피하기 위해, 등급 필터는 '전체보기'로 둔 채 AI 점수만으로도
+        # 거를 수 있게 한다. (자세한 이유는 _render_ai_grade_filter_and_score 참고)
+        # ⚠️ [UI] 등급 필터 pills(이모지+한글)와 시각적 통일감을 주기 위해 점수
+        # 구간마다 등급처럼 느껴지는 이모지를 하나씩 붙였다(🚀최상~🌱입문).
+        # ── [AI 점수 일괄 계산 버튼] ────────────────────────────────────────
+        # 문제: 원래는 사용자가 "700~799" 같은 특정 점수 구간 pill을 눌러야만
+        # 그제서야 후보 전체(최대 150종목)의 AI 종합점수 계산이 시작됐다. 이
+        # 계산은 종목당 3번의 외부 호출이 필요한 무거운 배치라서, 사용자
+        # 입장에서는 "필터 하나 눌렀을 뿐인데 몇 분씩 로딩"으로 느껴졌다.
+        # 해결: "스캔 실행"과 별개로, 언제든 미리 눌러서 전체 후보의 AI
+        # 점수를 백그라운드로 미리 계산해둘 수 있는 버튼을 추가한다. 완전히
+        # 새 계산 경로가 아니라 기존 _render_ai_grade_filter_and_score를
+        # 그대로 재사용하되, display_df(현재 필터링된 일부)가 아니라
+        # _reco_df(전체 후보)를 넘겨서 계산 범위를 넓힌 것뿐이다 — 그래서
+        # 한 번 눌러두면 이후 어떤 점수 구간 pill을 눌러도(또는 등급/시장
+        # 필터를 바꿔도) 이미 캐시에 다 있어서 즉시 결과가 나온다.
+        col_ai_label, col_ai_btn = st.columns([4, 1.6])
+        with col_ai_label:
+            st.markdown("<div style='font-size:13px; font-weight:600; color:#475569; margin:14px 0 6px;'>🤖 AI 종합점수 필터</div>", unsafe_allow_html=True)
+        with col_ai_btn:
+            st.markdown("<div style='margin-top:10px;'></div>", unsafe_allow_html=True)
+            _bulk_ai_clicked = st.button(
+                "🤖 AI 점수 일괄 계산",
+                use_container_width=True,
+                key="reco_ai_bulk_scan_btn",
+                help="점수 구간을 고르지 않아도, 지금 보이는 전체 후보 종목의 AI 종합점수를 미리 백그라운드로 계산해둡니다. 계산해두면 이후 점수 구간 필터를 눌렀을 때 바로 결과가 나옵니다.",
+            )
+        if _bulk_ai_clicked:
+            st.session_state['_reco_ai_bulk_scan'] = True
+            # 새 일괄 계산을 시작하니, 이전 완료 표시는 지금 상황과 맞지 않게
+            # 되므로 지운다(끝나면 아래에서 새로 채워짐).
+            st.session_state.pop('_reco_ai_bulk_scan_done_info', None)
 
-    if market_filter != "전체" and not display_df.empty:
-        display_df = display_df[display_df['시장'].astype(str).str.contains(market_filter, na=False)]
-        funnel.append((f"시장 {market_filter}", len(display_df)))
-    if selected_grades and not display_df.empty:
-        display_df = display_df[display_df['등급'].str.contains("|".join(selected_grades))]
-    if selected_grades:
-        funnel.append((f"등급 {'·'.join(selected_grades)}", len(display_df)))
+        ai_grade_filter = st.pills(
+            "AI 등급 필터",
+            ["전체보기", "🚀 800~1000", "🔥 700~799", "⭐ 600~699", "✨ 500~599", "🌱 400~499"],
+            default="전체보기",
+            label_visibility="collapsed",
+            key="reco_ai_grade_pills",
+            help="AI 종합점수(1000점 만점, 추세·수급·거래량·재무·밸류·모멘텀·패턴·리스크 종합)로 필터링합니다. 저평가 등급 필터와 별개로 동시에 적용됩니다.",
+        )
+        if ai_grade_filter is None:
+            ai_grade_filter = "전체보기"
 
-    _ai_score_map, _fund_map, _mom_map = dict(_cache_s), dict(_cache_f), dict(_cache_m)
-    _ai_still_loading, _ai_done, _ai_total, _ai_stalled = False, 0, 0, False
-    _bulk_scan_active = st.session_state.get('_reco_ai_bulk_scan', False)
-    _any_score_filter = (ai_grade_filter != "전체보기") or (fund_grade_filter != "전체보기") or (mom_grade_filter != "전체보기")
-    _need_ai_calc = _any_score_filter or _bulk_scan_active
+        # ── [2026-10 추가] 기업체력 / 모멘텀 점수 필터 ──────────────────────────
+        # AI 종합점수(통합)는 그대로 두고, 같은 1000점 눈금으로 환산한 기업체력
+        # (재무+밸류)·모멘텀(추세+수급+거래량+모멘텀+패턴+리스크) 점수를 각각 따로
+        # 거를 수 있다. 세 필터(AI 종합/기업체력/모멘텀)는 서로 AND로 적용된다.
+        _SCORE_PILL_OPTIONS = ["전체보기", "🚀 800~1000", "🔥 700~799", "⭐ 600~699", "✨ 500~599", "🌱 400~499"]
+        st.markdown("<div style='font-size:13px; font-weight:600; color:#475569; margin:14px 0 6px;'>🏢 기업체력 점수 필터</div>", unsafe_allow_html=True)
+        fund_grade_filter = st.pills(
+            "기업체력 점수 필터",
+            _SCORE_PILL_OPTIONS,
+            default="전체보기",
+            label_visibility="collapsed",
+            key="reco_fund_grade_pills",
+            help="기업체력(재무+밸류, 원래 300점 만점)을 1000점 만점으로 환산한 점수로 필터링합니다. AI 종합점수·모멘텀 필터와 동시에 적용됩니다.",
+        )
+        if fund_grade_filter is None:
+            fund_grade_filter = "전체보기"
 
-    if _need_ai_calc and (_bulk_scan_active or not display_df.empty):
-        _target = _reco_df if _bulk_scan_active else display_df
-        _job_scores, _ai_still_loading, _ai_done, _ai_total, _ai_stalled = _render_ai_grade_filter_and_score(_target, _reco_df)
-        _fund_map, _mom_map = get_ai_subscore_maps(_target['종목코드'])
-        _existing = st.session_state.get('_reco_ai_score_cache', {})
-        _existing.update(_job_scores)
-        st.session_state['_reco_ai_score_cache'] = _existing
-        _ai_score_map = _job_scores   # 필터에는 "이번 계산 대상의 점수"만 쓴다(기존과 동일한 의미)
-        if _bulk_scan_active and not _ai_still_loading:
-            st.session_state['_reco_ai_bulk_scan'] = False
-            st.session_state['_reco_ai_bulk_scan_done_info'] = {'count': _ai_total, 'ts': time.time()}
+        st.markdown("<div style='font-size:13px; font-weight:600; color:#475569; margin:14px 0 6px;'>🚀 모멘텀 점수 필터</div>", unsafe_allow_html=True)
+        mom_grade_filter = st.pills(
+            "모멘텀 점수 필터",
+            _SCORE_PILL_OPTIONS,
+            default="전체보기",
+            label_visibility="collapsed",
+            key="reco_mom_grade_pills",
+            help="모멘텀(추세·수급·거래량·모멘텀·AI패턴·리스크, 원래 700점 만점)을 1000점 만점으로 환산한 점수로 필터링합니다. AI 종합점수·기업체력 필터와 동시에 적용됩니다.",
+        )
+        if mom_grade_filter is None:
+            mom_grade_filter = "전체보기"
 
-    for _flt_name, _flt_value, _flt_map in (("AI", ai_grade_filter, _ai_score_map),
-                                            ("기업체력", fund_grade_filter, _fund_map),
-                                            ("모멘텀", mom_grade_filter, _mom_map)):
-        if _flt_value != "전체보기":
-            if not display_df.empty:
-                _lo, _hi = _RECO_SCORE_BANDS[_flt_value]
-                display_df = display_df[display_df['종목코드'].apply(
-                    lambda c, _m=_flt_map, _lo=_lo, _hi=_hi: (lambda v: v is not None and _lo <= v <= _hi)(_m.get(str(c).zfill(6))))]
-            funnel.append((f"{_flt_name} {_flt_value}", len(display_df)))
+        # ── [추가 옵션] 등급 필터·AI 필터처럼 후보를 고르는 축이 아니라, 채점
+        # 기준 자체를 조정하는 온오프 토글류라서 따로 묶었다.
+        st.markdown("<div style='font-size:13px; font-weight:600; color:#475569; margin:14px 0 6px;'>⚙️ 추가 옵션</div>", unsafe_allow_html=True)
+        strict_debt = st.toggle("부채비율 '엄격 기준' 적용 (권장)", value=True, help="해제 시 모든 등급의 부채비율 허들을 300%로 완화하여 더 많은 종목을 탐색합니다.")
+        # ⚠️ [기능 제거 — 최소 거래대금 필터] 오늘 누적 거래대금은 조회 시점(특히 장
+        # 시작 직후)에 따라 값이 왜곡되고(모든 종목이 낮게 나옴), 종목마다 네이버
+        # realtime API를 추가로 한 번씩 더 호출해야 해서 스캔 체감 속도에도 영향이
+        # 있었다. 실효성 대비 비용이 크다고 판단해 필터 자체(토글·조회 함수·배치
+        # 계산 로직)를 제거했다.
 
-    _badge_map = {**_cache_s, **{k: v for k, v in _ai_score_map.items() if v is not None}}
+        def assign_grade(row, is_strict):
+            per, pbr, roe, debt, drop, div = row['PER'], row['PBR'], row['ROE'], row['부채비율'], row['고점 / 하락률'], row['배당수익률']
+            
+            s_debt = 100 if is_strict else 300
+            a_debt = 120 if is_strict else 300
+            b_debt = 150 if is_strict else 300
+            c_debt = 200 if is_strict else 300
+            d_debt = 300
+            
+            if per <= 8 and pbr <= 0.8 and roe >= 12 and debt <= s_debt and drop <= -20.0 and div >= 3.0:
+                return "💎 S급 초저평가 고배당"
+            elif per <= 12 and pbr <= 1.2 and roe >= 10 and debt <= a_debt and drop <= -15.0 and div >= 1.5:
+                return "🥇 A급 우량 가치주"
+            elif per <= 15 and pbr <= 1.5 and roe >= 8 and debt <= b_debt and drop <= -10.0:
+                return "🥈 B급 적정 가치주"
+            elif per <= 25 and pbr <= 2.5 and roe >= 5 and debt <= c_debt and drop <= -5.0:
+                return "🥉 C급 성장 기대주"
+            elif per <= 40 and pbr <= 4.0 and roe >= 0 and debt <= d_debt and drop <= 0.0:
+                return "👀 D급 관심 종목"
+            return None
 
-    # ── 5) 적용 상태 한 줄 (+초기화) ────────────────────────────────────────
-    applied = []
-    if market_filter != "전체":
-        applied.append(market_filter)
-    if selected_grades:
-        applied.append("등급 " + "·".join(selected_grades))
-    if ai_grade_filter != "전체보기":
-        applied.append(f"AI {ai_grade_filter}")
-    if fund_grade_filter != "전체보기":
-        applied.append(f"기업체력 {fund_grade_filter}")
-    if mom_grade_filter != "전체보기":
-        applied.append(f"모멘텀 {mom_grade_filter}")
-    if not strict_debt:
-        applied.append("부채 기준 완화(300%)")
-    if sort_choice != "자동":
-        applied.append(f"정렬 {sort_choice}")
+        display_df = _reco_df.copy()
+        display_df['등급'] = display_df.apply(lambda row: assign_grade(row, strict_debt), axis=1)
+        display_df = display_df.dropna(subset=['등급']) 
 
-    if applied:
-        c_applied, c_reset = st.columns([4, 1])
-        with c_applied:
-            st.caption("적용 중: " + " · ".join(applied))
-            _flow = [f"후보 {n_total:,}", f"등급 충족 {n_graded:,}"] + [f"{lb} {n:,}" for lb, n in funnel]
-            st.caption("건수 흐름: " + " → ".join(_flow))
-        with c_reset:
-            st.button("초기화", key="reco_reset_btn", on_click=_reco_reset_filters)
+        if market_filter != "전체":
+            display_df = display_df[display_df['시장'].str.contains(market_filter)]
 
-    # 계산이 덜 끝난 상태에서 점수 필터가 걸려 있으면 결과 목록을 그리지 않는다(기존 동작 유지)
-    if _ai_still_loading and _any_score_filter:
-        _ai_pct = int((_ai_done / _ai_total) * 100) if _ai_total else 0
-        if _ai_stalled:
-            st.warning(f"AI 종합점수 계산이 멈춘 것 같습니다 ({_ai_done}/{_ai_total}건, {_ai_pct}%에서 진행이 없습니다). 네트워크 조회가 지연되고 있을 수 있어요.")
-            st.button("이어서 계산하기", key="reco_ai_stall_refresh")  # 클릭 자체가 rerun
-        else:
-            st.progress(min(max(_ai_pct, 0), 100) / 100,
-                        text=f"AI 종합점수를 계산하는 중입니다 ({_ai_done}/{_ai_total}건). 완료되면 결과가 한 번에 표시됩니다.")
-        return
+        if selected_grade != "전체보기":
+            grade_key = selected_grade.split()[1] 
+            display_df = display_df[display_df['등급'].str.contains(grade_key)]
 
-    if _ai_still_loading and _bulk_scan_active:
-        _ai_pct = int((_ai_done / _ai_total) * 100) if _ai_total else 0
-        if _ai_stalled:
-            st.warning(f"AI 점수 일괄 계산이 멈춘 것 같습니다 ({_ai_done}/{_ai_total}건, {_ai_pct}%에서 진행이 없습니다). 네트워크 조회가 지연되고 있을 수 있어요.")
-            st.button("이어서 계산하기", key="reco_ai_bulk_stall_refresh")
-        else:
-            st.progress(min(max(_ai_pct, 0), 100) / 100,
-                        text=f"AI 점수 일괄 계산 중 ({_ai_done}/{_ai_total}건) — 계산되는 동안에도 목록을 볼 수 있어요.")
-    elif st.session_state.get('_reco_ai_bulk_scan_done_info'):
-        _di = st.session_state['_reco_ai_bulk_scan_done_info']
-        st.caption(f"AI 점수 일괄 계산 완료 ({_di['count']}건, {_reco_fmt_ago(_di['ts'])})")
+        _ai_score_map = {}
+        _ai_still_loading = False
+        _ai_done, _ai_total = 0, 0
+        _ai_stalled = False
+        # ⚠️ [일괄 계산 버튼과의 연동] "AI 점수 일괄 계산" 버튼을 눌러두면
+        # (_reco_ai_bulk_scan=True), 지금 선택된 점수 구간 pill과 무관하게
+        # display_df(등급/시장 필터링된 일부)가 아니라 _reco_df(전체 후보)를
+        # 넘겨서 계산 범위를 넓힌다. display_df는 항상 _reco_df의 부분집합이라
+        # (8339줄에서 .copy()로 파생됨), 이렇게 넓혀서 계산해둔 캐시는 이후
+        # 어떤 등급/시장/점수 필터 조합을 눌러도 그대로 재사용된다.
+        _bulk_scan_active = st.session_state.get('_reco_ai_bulk_scan', False)
+        _any_score_filter = (ai_grade_filter != "전체보기") or (fund_grade_filter != "전체보기") or (mom_grade_filter != "전체보기")
+        _need_ai_calc = _any_score_filter or _bulk_scan_active
+        _fund_map, _mom_map = {}, {}
+        # ⚠️ [버그 수정] display_df가 이미 0행일 때 그 위에 .apply() 기반 필터를
+        # 또 적용하면, pandas가 빈 Series의 dtype을 제대로 추론하지 못해 boolean
+        # 마스크가 아닌 이상한 타입이 되고, 그걸로 인덱싱하면 행뿐 아니라 컬럼까지
+        # 통째로 날아간다(실측: KeyError('고점 / 하락률') at sort_values). AI
+        # 필터에서 이미 0건이 된 뒤 유동성 필터까지 체이닝될 때 재현됐다(예:
+        # AI 800~1000 구간에 맞는 종목이 하나도 없는 상태에서 유동성 필터까지 켜진 경우).
+        # 그래서 각 필터 전에 "이미 비어있지 않을 때만 적용"하도록 막았다. 단,
+        # 일괄 계산 버튼은 display_df가 아니라 _reco_df 기준으로 도니까
+        # display_df가 비어도(예: 등급 필터에 걸리는 종목이 하나도 없어도) 막지 않는다.
+        if _need_ai_calc and (_bulk_scan_active or not display_df.empty) and not _reco_df.empty:
+            _ai_calc_target_df = _reco_df if _bulk_scan_active else display_df
+            _ai_score_map, _ai_still_loading, _ai_done, _ai_total, _ai_stalled = _render_ai_grade_filter_and_score(_ai_calc_target_df, _reco_df)
+            # ── [버그 수정: "AI 재무 데이터가 준비되지 않았습니다"가 배치 완료 후에도
+            # 계속 뜨던 문제] 위에서 계산된 _ai_score_map은 이 스코프 지역 변수라서,
+            # 카드 렌더링부(9428줄)가 "이미 계산됐는지" 확인할 때 조회하는
+            # st.session_state['_reco_ai_score_cache']에는 실제로 반영된 적이 없었다.
+            # 그래서 배치가 실제로 이 종목까지 끝났어도 항상 미완료로 오판되어
+            # "지금 불러오기" 버튼을 매번 눌러야 했다. 여기서 세션 캐시를 함께
+            # 채워서 다음 rerun부터 정상적으로 "이미 계산됨"을 인식하게 한다.
+            # (점수 계산이 실패(None)한 종목도 fetch_financial_data 자체는 이미
+            # 시도된 것이므로 함께 반영한다.)
+            _fund_map, _mom_map = get_ai_subscore_maps(_ai_calc_target_df['종목코드'])
+            _existing_reco_cache = st.session_state.get('_reco_ai_score_cache', {})
+            _existing_reco_cache.update(_ai_score_map)
+            st.session_state['_reco_ai_score_cache'] = _existing_reco_cache
+            if _bulk_scan_active and not _ai_still_loading:
+                # 일괄 계산이 끝났으면 버튼 상태를 꺼서, 다음 rerun부터는 이
+                # 무거운 전체 재계산을 매번 반복하지 않고 캐시만 조회한다.
+                st.session_state['_reco_ai_bulk_scan'] = False
+                # ⚠️ [완료 표시 추가] 예전엔 계산이 끝나는 순간 진행률 캡션이
+                # 그냥 사라져서, 사용자가 "끝난 건지 그냥 멈춘 건지" 알 수 없었다
+                # (실측: 80% 근처에서 화면이 안 바뀌는 걸 보고 아직도 도는 중인
+                # 줄 알았는데 실제론 이미 끝나 있었던 사례). 완료된 시점의 건수·
+                # 시각을 세션에 남겨서, 아래에서 "완료됨" 표시를 계속 보여준다.
+                st.session_state['_reco_ai_bulk_scan_done_info'] = {
+                    'count': _ai_total,
+                    'ts': time.time(),
+                }
 
-    # ── 6) 결과 없음 ───────────────────────────────────────────────────────
-    if display_df.empty:
-        st.info("현재 필터 조합에 맞는 종목이 없습니다. 조건을 완화하거나 초기화해보세요.")
-        st.button("필터 초기화", key="reco_reset_empty", on_click=_reco_reset_filters)
-        return
+        if ai_grade_filter != "전체보기" and not display_df.empty:
+            # ⚠️ [배타적 구간으로 변경] 예전엔 ">= min_score"(누적, 상한 없음)라서
+            # "600+"를 골라도 700점·800점짜리가 다 같이 나왔다. 지금은 각 pill이
+            # 정확히 그 구간(예: 600~699)만 가리키도록 (min, max) 튜플로 바꿨다.
+            # 맨 위 구간(800~1000)만 사실상 상한이 없는 것과 같은 효과를 내도록
+            # max를 1000으로 둔다(1000점 만점이라 자연스러운 상한).
+            _ai_score_bands = {
+                "🌱 400~499": (400, 499), "✨ 500~599": (500, 599), "⭐ 600~699": (600, 699),
+                "🔥 700~799": (700, 799), "🚀 800~1000": (800, 1000),
+            }
+            _ai_min_score, _ai_max_score = _ai_score_bands[ai_grade_filter]
+            display_df = display_df[
+                display_df['종목코드'].apply(
+                    lambda c: (lambda v: v is not None and _ai_min_score <= v <= _ai_max_score)(_ai_score_map.get(str(c).zfill(6)))
+                )
+            ]
 
-    # ── 7) 정렬 ────────────────────────────────────────────────────────────
-    display_df = display_df.copy()
-    if sort_choice == "AI 점수 높은 순":
-        _sort_map = _badge_map
-        display_df['_s'] = display_df['종목코드'].apply(lambda c: _sort_map.get(str(c).zfill(6), -1))
-        display_df = display_df.sort_values('_s', ascending=False).drop(columns=['_s']).reset_index(drop=True)
-    elif sort_choice == "자동" and _any_score_filter:
-        if ai_grade_filter != "전체보기":
-            _sort_map = _ai_score_map
-        elif fund_grade_filter != "전체보기":
-            _sort_map = _fund_map
-        else:
-            _sort_map = _mom_map
-        display_df['_s'] = display_df['종목코드'].apply(
-            lambda c: (_sort_map.get(str(c).zfill(6)) if _sort_map.get(str(c).zfill(6)) is not None else -1))
-        display_df = display_df.sort_values('_s', ascending=False).drop(columns=['_s']).reset_index(drop=True)
-    else:
-        display_df = display_df.sort_values('고점 / 하락률', ascending=True).reset_index(drop=True)
+        # ── [2026-10 추가] 기업체력 / 모멘텀 점수 구간 필터 (AI 종합 필터와 동일한 구간) ──
+        _score_bands_common = {
+            "🌱 400~499": (400, 499), "✨ 500~599": (500, 599), "⭐ 600~699": (600, 699),
+            "🔥 700~799": (700, 799), "🚀 800~1000": (800, 1000),
+        }
+        for _flt_value, _flt_map in ((fund_grade_filter, _fund_map), (mom_grade_filter, _mom_map)):
+            if _flt_value != "전체보기" and not display_df.empty:
+                _lo, _hi = _score_bands_common[_flt_value]
+                display_df = display_df[
+                    display_df['종목코드'].apply(
+                        lambda c, _m=_flt_map, _lo=_lo, _hi=_hi: (
+                            lambda v: v is not None and _lo <= v <= _hi
+                        )(_m.get(str(c).zfill(6)))
+                    )
+                ]
 
-    # ── 8) 목록: 20건씩(더 보기) · 상세는 '상세 보기'를 켠 종목만 ─────────────────
-    total_n = len(display_df)
-    _sig = (market_filter, tuple(selected_grades), strict_debt, ai_grade_filter, fund_grade_filter,
-            mom_grade_filter, sort_choice, n_total)
-    if st.session_state.get('_reco_filter_sig') != _sig:
-        st.session_state['_reco_filter_sig'] = _sig
-        st.session_state['_reco_page_n'] = _RECO_PAGE_SIZE
-    shown_n = min(st.session_state.get('_reco_page_n', _RECO_PAGE_SIZE), total_n)
-    page_df = display_df.iloc[:shown_n]
+        username = st.session_state.get("auth_user")
 
-    st.markdown(f"**추천 {total_n:,}건**")
-
-    username = st.session_state.get("auth_user")
-    try:
-        _wl = load_watchlist(username)
-        _saved_codes = set(_wl["종목코드"].astype(str)) if not _wl.empty else set()
-    except Exception:
-        _saved_codes = set()
-
-    for _, row in page_df.iterrows():
-        name = row['종목명']
-        code = str(row['종목코드']).zfill(6)
-        grade_label = row['등급']
-        is_saved = normalize_kr_code(code) in _saved_codes
-
-        with st.container(key=f"reco_row_{code}"):
-            st.markdown(_reco_row_text(row, grade_label, _badge_map.get(code)))
-            _a1, _a2 = st.columns(2)
-            with _a1:
-                show_detail = st.toggle("상세 보기", key=f"reco_detail_{code}")
-            with _a2:
-                st.button("관심종목 해제" if is_saved else "관심종목 추가", key=f"reco_star_{code}",
-                          on_click=_reco_toggle_watch, args=(username, code, name, is_saved))
-            if show_detail:
-                _reco_render_detail(row, grade_label)
-
-    st.caption(f"{shown_n:,} / {total_n:,}건 표시 중")
-    if shown_n < total_n:
-        st.button(f"더 보기 (+{min(_RECO_PAGE_SIZE, total_n - shown_n)}건)", key="reco_more_btn", on_click=_reco_more)
-
-    # ── 9) 부가 정보(접힘): 스캔 진단 · 등급 기준표 ───────────────────────────
-    _s2 = st.session_state.get('_reco_stage2_diag')
-    if _s2:
-        with st.expander("최근 스캔 진단", expanded=False):
-            _t = _reco_fmt_ago(_s2.get('ts', 0))
-            if _s2.get('stage2_timed_out', 0) > 0:
-                st.caption(f"최근 스캔({_t}): 후보 {_s2['candidates_total']}개 중 {_s2['stage2_completed']}개 처리 완료, "
-                           f"**{_s2['stage2_timed_out']}개는 25초 제한으로 타임아웃**(결과 건수가 상한(300건)보다 적게 나온 주된 이유일 수 있어요) · "
-                           f"52주 고점 조건까지 통과: {_s2['stage2_passed']}개")
+        # ⚠️ [버그 수정: 계산 도중 결과가 나왔다 사라졌다 하는 현상] 예전엔
+        # AI 점수/거래대금이 아직 다 안 끝난 상태에서도 "그 순간까지 확인된 것만"
+        # 곧바로 걸러서 보여줬다. 그런데 이 배치 계산은 스레드풀 상황에 따라
+        # 종목별 완료 순서가 들쭉날쭉하고, 타임아웃된 종목은 다음 rerun에서 다시
+        # 계산되면서 실시간 시세가 살짝 달라져 경계값(예: 700점) 근처 종목이
+        # 점수 구간을 넘나들 수 있다. 그 결과 사용자 입장에서는 "종목이 나왔다
+        # 안 나왔다, 다른 종목으로 바뀌었다" 하는 것처럼 보여 혼란을 줬다.
+        # 계산이 완전히 끝나기 전까지는 목록 자체를 그리지 않고, 다 끝난 뒤
+        # "한 번에 정리된" 결과만 보여주도록 바꾼다.
+        if _ai_still_loading and _any_score_filter:
+            # 사용자가 실제로 점수 구간(예: 700~799)을 골라서 그 결과를 봐야
+            # 하는 상황이라, 계산이 안 끝나면 목록을 보여줄 수 없다 → 기존처럼
+            # 화면을 막고 진행률만 보여준다.
+            _ai_pct = int((_ai_done / _ai_total) * 100) if _ai_total else 0
+            if _ai_stalled:
+                st.warning(f"⚠️ AI 종합점수 계산이 멈춘 것 같습니다 ({_ai_done}/{_ai_total}건, {_ai_pct}%에서 진행이 없습니다). 네트워크 조회가 지연되고 있을 수 있어요.")
+                if st.button("🔄 새로고침해서 이어서 계산하기", key="reco_ai_stall_refresh"):
+                    st.rerun()
             else:
-                st.caption(f"최근 스캔({_t}): 후보 {_s2['candidates_total']}개 전부 25초 안에 처리 완료(타임아웃 없음) · "
-                           f"52주 고점 조건까지 통과: {_s2['stage2_passed']}개")
-    with st.expander("등급 기준표", expanded=False):
-        st.markdown(_RECO_GRADE_TABLE_MD)
+                # [수정] 사용자 요청으로 수동 새로고침 버튼 제거. 정체(stall) 감지 시에는
+                # 위 _ai_stalled 분기에서 여전히 "새로고침해서 이어서 계산하기" 버튼을
+                # 보여주므로, 진행이 실제로 멈췄을 때의 탈출구는 그대로 남아있다.
+                # [수정] st.info(⏳ 고정 이모지) → 같은 배색의 박스를 직접 그리고
+                # 그 안에 회전 스피너(_spin_span_html)를 넣는 방식으로 교체.
+                st.markdown(
+                    f'<div style="display:flex; align-items:center; gap:2px; background:#EFF6FF; '
+                    f'border:1px solid #BFDBFE; border-radius:6px; padding:8px 12px; '
+                    f'margin-bottom:10px; font-size:14px; color:#1E40AF;">'
+                    f'{_spin_span_html("#1E40AF")}'
+                    f'<span>AI 종합점수를 계산하는 중입니다 ({_ai_done}/{_ai_total}건, {_ai_pct}%). '
+                    f'완료되면 결과가 한 번에 표시됩니다...</span>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+            return
+        elif _ai_still_loading and _bulk_scan_active:
+            # "전체보기" 상태에서 [AI 점수 일괄 계산] 버튼만 눌러둔 경우 —
+            # 지금 화면에는 아직 점수 필터가 안 걸려 있으니 계산이 끝날 때까지
+            # 굳이 목록을 가릴 필요가 없다. 진행률만 살짝 보여주고 아래 목록은
+            # 정상적으로 계속 렌더링한다.
+            _ai_pct = int((_ai_done / _ai_total) * 100) if _ai_total else 0
+            if _ai_stalled:
+                st.warning(f"⚠️ AI 점수 일괄 계산이 멈춘 것 같습니다 ({_ai_done}/{_ai_total}건, {_ai_pct}%에서 진행이 없습니다). 네트워크 조회가 지연되고 있을 수 있어요.")
+                if st.button("🔄 새로고침해서 이어서 계산하기", key="reco_ai_bulk_stall_refresh"):
+                    st.rerun()
+            else:
+                # [2026-08-21 수정] 사용자 요청으로 수동 새로고침 버튼 제거.
+                # (정체 감지 시에는 위 _ai_stalled 분기에서 여전히 "새로고침해서
+                # 이어서 계산하기" 버튼을 보여주므로, 진행이 멈췄을 때의 탈출구는
+                # 남아있다.)
+                # [수정] st.caption(🤖 고정 이모지) → caption과 동일한 스타일(회색, 작은 글씨)의
+                # div를 직접 그리고 그 안에 회전 스피너(_spin_span_html)를 넣는 방식으로 교체.
+                st.markdown(
+                    f'<div style="display:flex; align-items:center; gap:2px; '
+                    f'color:#808495; font-size:14px; margin-top:-8px; margin-bottom:8px;">'
+                    f'{_spin_span_html("#808495")}'
+                    f'<span>AI 점수 일괄 계산 중... ({_ai_done}/{_ai_total}건, {_ai_pct}%) '
+                    f'— 계산되는 동안에도 아래 목록은 그대로 보실 수 있어요.</span>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+        elif st.session_state.get('_reco_ai_bulk_scan_done_info'):
+            # ⚠️ [완료 표시] 계산이 끝난 뒤에도 (다음 스캔을 새로 누르기 전까지)
+            # 계속 남아있는 안내 — "조용히 사라짐" 대신 "확실히 끝났다"는 걸
+            # 알려준다.
+            _done_info = st.session_state['_reco_ai_bulk_scan_done_info']
+            _mins_ago = int((time.time() - _done_info['ts']) / 60)
+            _time_str = "방금 전" if _mins_ago < 1 else f"{_mins_ago}분 전"
+            st.caption(f"✅ AI 점수 일괄 계산 완료 ({_done_info['count']}건, {_time_str}) — 모든 점수 구간 필터를 바로 확인하실 수 있어요.")
 
+        # ⚠️ [방어 코드] 위 필터링 과정에서 어떤 이유로든(pandas 버전 이슈 포함)
+        # display_df가 컬럼까지 잃어버린 채로 넘어오는 상황을 대비해, sort_values를
+        # 부르기 전에 반드시 empty 여부부터 확인한다 — 근본 원인이 또 있더라도
+        # 화면이 통째로 죽는 것만은 막기 위함.
+        if display_df.empty:
+            st.info(f"현재 설정된 필터({market_filter}, {selected_grade}, AI {ai_grade_filter}, 기업체력 {fund_grade_filter}, 모멘텀 {mom_grade_filter})에 부합하는 종목이 없습니다. 조건을 완화해보세요.")
+        else:
+            # ── [정렬 기준: AI 점수 구간 선택 시 점수 내림차순] ──────────────────
+            # 기존에는 AI 점수 구간(예: 700~799)을 골라도 항상 '고점 / 하락률' 오름차순
+            # 으로만 정렬되어, 같은 구간 안에서 점수가 높은 종목이 먼저 보인다는 보장이
+            # 없었다. AI 점수는 위 필터링 단계(_ai_score_map)에서 이미 계산이 끝난
+            # 상태라 여기서는 추가 API 호출·재계산 없이 그 값으로 정렬만 바꾸면 되므로
+            # 속도에는 영향이 없다. 점수 구간을 고르지 않은 '전체보기'일 때는 기존과
+            # 동일하게 하락률 기준 정렬을 유지한다(원래 화면 흐름 유지).
+            if _any_score_filter:
+                if ai_grade_filter != "전체보기":
+                    _sort_map = _ai_score_map
+                elif fund_grade_filter != "전체보기":
+                    _sort_map = _fund_map
+                else:
+                    _sort_map = _mom_map
+                display_df['_ai_score_sort'] = display_df['종목코드'].apply(
+                    lambda c: (_sort_map.get(str(c).zfill(6)) if _sort_map.get(str(c).zfill(6)) is not None else -1)
+                )
+                display_df = display_df.sort_values('_ai_score_sort', ascending=False).drop(columns=['_ai_score_sort']).reset_index(drop=True)
+            else:
+                display_df = display_df.sort_values('고점 / 하락률', ascending=True).reset_index(drop=True)
+            # ── [페이지네이션 제거: 한 번에 전체 표시] ────────────────────────
+            # 기존에는 "결과 보기"를 누른 뒤에도 PAGE_SIZE(15)개씩 "더 보기"를 눌러야
+            # 다음 종목들이 나오는 구조였다. 그런데 이 시점(정렬 이후)에는 AI 점수
+            # 계산·거래대금 필터·정렬이 이미 다 끝난 상태라, "더 보기"를 눌러도 추가
+            # 계산이나 조회가 발생하는 게 아니라 이미 준비된 데이터를 몇 개 더 그릴지
+            # 결정만 할 뿐이었다. 그런데도 매번 st.rerun()이 발생해 화면이 깜빡였고,
+            # 이미 내림차순(AI 점수) 정렬이 되어 있어 사용자 입장에서는 상위 종목이
+            # 잘려 보이다 말다 하는 것도 어색했다. "결과 보기" 클릭 게이트(최초
+            # 렌더링 부하 방지)는 그대로 유지하되, 클릭한 뒤에는 더 보기 없이 전체를
+            # 한 번에 그린다.
+            PAGE_SIZE = None
+            total_n = len(display_df)
+            # ⚠️ total_n을 시그니처에 넣지 않는다 — AI 등급 필터가 점진적으로 채워지는
+            # 동안(백그라운드 계산이 끝날 때마다) total_n이 계속 바뀌는데, 그때마다
+            # "결과 보기"가 리셋돼 화면이 계속 접혔다 펼쳐지는 부작용이 생긴다. 대신
+            # len(_reco_df)(원본 후보 개수, 새 스캔이 돌기 전까진 불변)로 "새 스캔이
+            # 돌았는지"만 판단한다.
+            _reco_filter_sig = (market_filter, strict_debt, selected_grade, ai_grade_filter, fund_grade_filter, mom_grade_filter, len(_reco_df))
+            if st.session_state.get('_reco_filter_sig') != _reco_filter_sig:
+                st.session_state['_reco_filter_sig'] = _reco_filter_sig
+                st.session_state['_reco_shown'] = False
+
+            # ── [진단 캡션] "결과 건수가 스캔마다 왜 다른가"를 바로 확인할 수 있도록,
+            # 가장 최근 스캔에서 2단계(52주 고점 매칭)가 몇 개 후보 중 몇 개를 25초
+            # 안에 처리했는지 보여준다. 전체보기 상태의 결과 건수는 이 '통과' 수와
+            # 거의 같으므로, 타임아웃 수가 0이 아니면 "결과 건수가 적은 건 필터가
+            # 빡빡해서가 아니라 스캔이 시간 안에 다 못 끝났기 때문"임을 바로 알 수 있다.
+            _s2 = st.session_state.get('_reco_stage2_diag')
+            if _s2:
+                _s2_mins_ago = int((time.time() - _s2.get('ts', 0)) / 60)
+                _s2_time_str = "방금 전" if _s2_mins_ago < 1 else f"{_s2_mins_ago}분 전"
+                if _s2.get('stage2_timed_out', 0) > 0:
+                    st.caption(
+                        f"🔍 최근 스캔 진단 ({_s2_time_str}): 후보 {_s2['candidates_total']}개 중 "
+                        f"{_s2['stage2_completed']}개 처리 완료, **{_s2['stage2_timed_out']}개는 25초 "
+                        f"제한으로 타임아웃**(→ 결과 건수가 상한(300건)보다 적게 나온 주된 이유일 수 있어요) · "
+                        f"52주 고점 조건까지 통과: {_s2['stage2_passed']}개"
+                    )
+                else:
+                    st.caption(
+                        f"🔍 최근 스캔 진단 ({_s2_time_str}): 후보 {_s2['candidates_total']}개 전부 25초 "
+                        f"안에 처리 완료(타임아웃 없음) · 52주 고점 조건까지 통과: {_s2['stage2_passed']}개"
+                    )
+
+            if not st.session_state.get('_reco_shown', False):
+                # [클릭 게이트] 탭 진입/필터 변경 즉시 종목 카드를 전부 그리면(많을 때는
+                # 수십~백 개) 매번 렌더링 부하가 커서 탭 전환이 버벅였다. 그래서 결과를
+                # 미리 그리지 않고, 사용자가 직접 "결과 보기"를 눌렀을 때만 그리기 시작한다.
+                if st.button(f"🔽 결과 보기 ({total_n}건)", use_container_width=True, key="reco_show_btn"):
+                    st.session_state['_reco_shown'] = True
+                    st.rerun()
+            else:
+                if st.button("🔼 결과 접기", key="reco_hide_btn"):
+                    st.session_state['_reco_shown'] = False
+                    st.rerun()
+
+                # [전체 표시] 결과 보기를 누르면 페이지 단위로 끊지 않고 전체(total_n)를
+                # 한 번에 그린다. 위에서 이미 정렬(AI 점수 구간 선택 시 점수 내림차순,
+                # 전체보기 시 하락률 오름차순)이 끝난 상태라, 상위 종목부터 순서대로
+                # 그대로 다 보여주면 된다.
+                n_show = total_n
+                page_df = display_df.iloc[:n_show]
+
+                # ⚠️ [되돌림 — 2026-08-12] "AI 필터가 꺼져있어도 화면에 보이는
+                # page_df만큼은 자동으로 배지를 계산해서 보여준다"는 기능을 넣었었는데,
+                # 실측 로그에서 스캔이 끝난 뒤에도 '추천 종목' 페이지가 0.1~1초 간격의
+                # 재실행 스팸을 계속 일으키며 '공유'/'오케스트레이션' 풀이 번갈아
+                # "완전히 막혀있어 새 풀로 교체함" 상태에 빠지는 게 확인됐다. 페이지에
+                # 진입할 때마다(=폴링 재실행마다) 배경 계산이 계속 재점화되면서
+                # 스레드풀에 부담이 누적된 것으로 보인다. 그래서 AI 점수 배지는
+                # 다시 "AI 등급 필터를 켰을 때만" 계산하도록 보수적인 방식으로
+                # 되돌린다 — 화면에 자동으로 배지가 뜨는 편의는 포기하더라도,
+                # 안정성을 우선한다.
+                for _, row in page_df.iterrows():
+                    name  = row['종목명']
+                    code  = str(row['종목코드']).zfill(6)
+                    market_str = row.get('시장', '')
+                    price = row['현재가_num']
+                    drop_pct = row['고점 / 하락률']
+                    per, pbr, roe, debt = row['PER'], row['PBR'], row['ROE'], row['부채비율']
+                    div = row.get('배당수익률', 0.0)
+                    grade_label = row['등급']
+                    source_badge = row.get('데이터출처', '🌐 실시간')
+                    _ai_score_val = _ai_score_map.get(code)
+                    # ⚠️ [UI 정리] 등급·AI점수·출처 배지 3개의 font-size/padding/
+                    # border-radius가 제각각이라 크기가 안 맞아 보였다. 세 배지 모두
+                    # 같은 크기 규격(10px / 2px 8px / 9px)으로 통일하고, 색상만
+                    # 종류별로 다르게 줘서 구분한다. 순서도 "지금 이 카드를 판단하는 데
+                    # 중요한 순서"로 맞췄다: 등급(1차 분류) → AI 종합점수(2차 판단
+                    # 근거) → 데이터출처(참고용 메타정보, 가장 덜 중요).
+                    _BADGE_BASE = "font-size:10px; font-weight:700; padding:2px 8px; border-radius:9px; margin-left:6px;"
+                    grade_badge_html = f'<span style="{_BADGE_BASE} color:#111827; background:#FFFFFF; border:1px solid #D1D5DB;">{grade_label}</span>'
+                    ai_score_badge_html = (
+                        f'<span style="{_BADGE_BASE} color:#4F46E5; background:#EEF2FF; border:1px solid #C7D2FE;">'
+                        f'🎯 AI {int(_ai_score_val)}</span>'
+                        if _ai_score_val is not None else ''
+                    )
+                    source_badge_html = f'<span style="{_BADGE_BASE} font-weight:500; color:#64748B; background:#F1F5F9; border:1px solid #E2E8F0;">{source_badge}</span>'
+
+                    entry_2nd, entry_3rd = calc_entry_points(price, pbr, drop_pct, price)
+                    entry_2nd_pct = round((entry_2nd / price - 1) * 100, 1) if price else 0.0
+                    entry_3rd_pct = round((entry_3rd / price - 1) * 100, 1) if price else 0.0
+
+                    if "S급" in grade_label: bg_color = "#EEF2FF"
+                    elif "A급" in grade_label: bg_color = "#F0FDF4"
+                    elif "B급" in grade_label: bg_color = "#FEFCE8"
+                    elif "C급" in grade_label: bg_color = "#FFF5F5"
+                    else: bg_color = "#F8FAFC"
+
+                    is_saved = is_in_watchlist(username, code)
+
+                    with st.container(key=f"reco_card_{code}"):
+                        st.markdown(f"""
+                            <style>
+                            .st-key-reco_card_{code} {{
+                                background:{bg_color}; border:1px solid #E2E8F0; border-radius:8px;
+                                padding:16px 20px 4px 20px; margin-bottom:5px; margin-top:12px;
+                            }}
+                            .st-key-reco_card_{code} div[data-testid="stButton"] {{
+                                margin-top:6px; display:flex; justify-content:flex-end;
+                            }}
+                            .st-key-reco_card_{code} div[data-testid="stButton"] button {{
+                                background-color:transparent !important; border:none !important;
+                                outline:none !important; box-shadow:none !important;
+                                padding:0 !important; margin:0 !important; min-height:auto !important;
+                                line-height:1 !important; font-size:19px !important; color:#F59E0B !important;
+                            }}
+                            .st-key-reco_card_{code} div[data-testid="stButton"] button:hover,
+                            .st-key-reco_card_{code} div[data-testid="stButton"] button:focus,
+                            .st-key-reco_card_{code} div[data-testid="stButton"] button:focus:not(:active),
+                            .st-key-reco_card_{code} div[data-testid="stButton"] button:active {{
+                                background-color:transparent !important; border:none !important;
+                                outline:none !important; box-shadow:none !important; color:#D97706 !important;
+                            }}
+                            </style>
+                        """, unsafe_allow_html=True)
+
+                        col_content, col_star = st.columns([25, 1])
+                        with col_content:
+                            st.markdown(f"""
+                                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; padding-top:6px;">
+                                    <div>
+                                        <span style="font-size:15px; font-weight:700; color:#0F172A;">{name}</span>
+                                        <span style="font-size:11px; color:#94A3B8; margin-left:6px;">{code} | {market_str}</span>
+                                        {grade_badge_html}{ai_score_badge_html}{source_badge_html}
+                                    </div>
+                                    <div style="text-align:right;">
+                                        <span style="font-size:15px; font-weight:700; color:#0F172A;">{int(price):,}</span>
+                                        <span style="font-size:12px; font-weight:700; color:#16A34A; background:#FFFFFF; border: 1px solid #D1D5DB; padding:2px 8px; border-radius:12px; margin-left:8px;">52주최고 대비 {drop_pct:.1f}%</span>
+                                    </div>
+                                </div>
+                            """, unsafe_allow_html=True)
+                        with col_star:
+                            if st.button("⭐" if is_saved else "☆", key=f"reco_star_{code}", help="관심종목에서 제거" if is_saved else "관심종목에 추가"):
+                                if is_saved:
+                                    remove_from_watchlist(username, code)
+                                    st.toast(f"'{name}'을(를) 관심종목에서 제거했습니다.")
+                                else:
+                                    add_to_watchlist(username, code, name)
+                                    st.toast(f"'{name}'을(를) 관심종목에 추가했습니다.")
+                                st.rerun()
+
+                        st.markdown(f"""
+                            <div style="display:flex; gap:18px; font-size:12px; color:#64748B; margin:8px 0 12px 0; flex-wrap:wrap;">
+                                <span>PER <b style="color:#1E293B;">{per:.2f}배</b></span>
+                                <span>PBR <b style="color:#1E293B;">{pbr:.2f}배</b></span>
+                                <span>ROE <b style="color:#1E293B;">{roe:.1f}%</b></span>
+                                <span>부채비율 <b style="color:#1E293B;">{debt:.1f}%</b></span>
+                                <span>배당수익률 <b style="color:#DC2626;">{div:.1f}%</b></span>
+                            </div>
+                            <div style="display:flex; gap:10px; padding-bottom:16px;">
+                                <div style="flex:1; background:#FFFFFF; border:1px solid #E2E8F0; border-radius:6px; padding:8px 4px; text-align:center;">
+                                    <div style="font-size:11px; color:#94A3B8; margin-bottom:2px;">1차 진입 (비중 25%)</div>
+                                    <div style="font-size:13px; font-weight:700; color:#5A4EE5;">{int(price):,}</div>
+                                </div>
+                                <div style="flex:1; background:#FFFFFF; border:1px solid #E2E8F0; border-radius:6px; padding:8px 4px; text-align:center;">
+                                    <div style="font-size:11px; color:#94A3B8; margin-bottom:2px;">2차 진입 ({entry_2nd_pct:+.1f}% / 35%)</div>
+                                    <div style="font-size:13px; font-weight:700; color:#1E293B;">{int(entry_2nd):,}</div>
+                                </div>
+                                <div style="flex:1; background:#FFFFFF; border:1px solid #E2E8F0; border-radius:6px; padding:8px 4px; text-align:center;">
+                                    <div style="font-size:11px; color:#94A3B8; margin-bottom:2px;">3차 진입 ({entry_3rd_pct:+.1f}% / 40%)</div>
+                                    <div style="font-size:13px; font-weight:700; color:#1E293B;">{int(entry_3rd):,}</div>
+                                </div>
+                            </div>
+                        """, unsafe_allow_html=True)
+                
+                    with st.expander(f"{name} · AI 진단 · 재무분석"):
+                        # ── [버그 수정: 메인 렌더 스레드가 네트워크 호출로 최대 20~30초씩
+                        # 멈추던 문제] st.expander 안의 코드는 접혀있어도(펼치지 않아도)
+                        # 매 rerun마다 그대로 실행된다. 그런데 render_ai_diagnosis →
+                        # calc_ai_scores_detailed → fetch_financial_data는 캐시가
+                        # 비어있으면(@st.cache_data 미스) 네이버/FnGuide에 동기(requests.get,
+                        # 최대 10초×여러 번)로 직접 접속한다. 리스트에 표시되는 종목 수만큼
+                        # 이게 반복되면 "추천 종목" 페이지 전체가 그 시간만큼 멈춰버렸다
+                        # (실측: 워치독 로그에서 메인 스레드가 fetch_naver_wisereport_data
+                        # 내부 requests.get에 멈춰있는 게 확인됨).
+                        #
+                        # 내부적으로 다시 병렬화하는 건 이미 한 번 시도했다가 orchestration
+                        # 풀↔shared 풀 순환 대기로 데드락이 나서 되돌린 이력이 있으므로
+                        # (calc_ai_scores_detailed 문서 참고) 여기서도 병렬화 대신, 이미
+                        # 이 파일의 배당 탭에서 쓰던 것과 동일한 패턴 — "명시적 클릭 전에는
+                        # 무거운 네트워크 호출을 시작하지 않는다" — 을 그대로 적용한다.
+                        #
+                        # AI 종합점수 배치(_render_ai_grade_filter_and_score)가 백그라운드
+                        # 스레드풀에서 이미 이 종목을 계산해뒀다면(=st.session_state의
+                        # _reco_ai_score_cache에 존재) fetch_financial_data가 이미
+                        # @st.cache_data에 데워져 있어 즉시(네트워크 왕복 없이) 렌더링되므로
+                        # 클릭 없이 바로 보여준다. 아직 배치가 이 종목까지 못 왔다면, 버튼을
+                        # 눌러야만 그 순간 딱 이 종목 하나에 대해서만 네트워크 호출이 발생한다.
+                        _diag_ready_key = f"reco_diag_ready_{code}"
+                        _ai_cache_now = st.session_state.get('_reco_ai_score_cache', {})
+                        _diag_is_warm = (code in _ai_cache_now) or st.session_state.get(_diag_ready_key, False)
+
+                        if _diag_is_warm:
+                            render_ai_diagnosis(name, code, per, pbr, roe, debt, drop_pct, div, grade_label)
+                        else:
+                            st.info("⏳ 아직 AI 재무 데이터가 준비되지 않았습니다. 배치 계산이 끝날 때까지 기다리시거나, 아래 버튼으로 이 종목만 지금 바로 불러올 수 있어요 (몇 초 소요될 수 있습니다).")
+                            if st.button(f"⚡ {name} AI 진단 지금 불러오기", key=f"reco_diag_load_{code}"):
+                                st.session_state[_diag_ready_key] = True
+                                st.rerun()
+                        st.markdown("<hr style='margin:16px 0 12px 0; border-color:#E5E7EB;'>", unsafe_allow_html=True)
+
+                        btn_key = f"reco_fn_{code}"
+                        data_key = f"reco_fn_data_{code}"
+                        if st.button(f"📊 실시간 재무 데이터 불러오기 (FnGuide)", key=btn_key):
+                            with st.spinner(f"'{name}'의 최신 기업 개요와 재무제표를 가져오는 중입니다..."):
+                                st.session_state[data_key] = True
+                        if st.session_state.get(data_key):
+                            draw_fnguide_details(code)
+
+
+                # ⚠️ "더 보기" 버튼 제거됨 — 위에서 이미 n_show = total_n으로 전체를
+                # 한 번에 그리므로 더 불러올 필요가 없다.
 
 SCREENER_PRESETS = {
     "1단계 · 배당형 저평가": {
